@@ -105,6 +105,15 @@ pub fn slug(s: &str) -> String {
     if out.is_empty() { "preset".into() } else { out }
 }
 
+/// `base` if `taken` doesn't hold it, else the first free of `base-2`, `base-3`…: a preset id no
+/// other preset has (#4903).
+pub fn free_id(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2u64..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).unwrap_or_else(|| base.to_string())
+}
+
 /// Serialise presets as a `.lcpreset` file (favourite/built-in flags are not exported).
 pub fn to_lcpreset(presets: &[Preset]) -> String {
     let presets = presets.iter().map(|p| Preset { favorite: false, builtin: false, ..p.clone() }).collect();
@@ -171,28 +180,85 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// How long a preview whose photo didn't load stands before the photo is read again.
+pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Session {
-    /// The settings after applying `preset` to photo `id` at `amount`. The settings the preset
-    /// names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
+    /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
+    /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
+    /// (as the commit of an edit works it out: [`Session::refresh_auto_wb`]). The UI's hover previews and
+    /// thumbnails use this, so hovering shows what a click commits. A preset that converts alike costs
+    /// nothing more; the others are worked out once and remembered ([`Session::auto_wb_memo`]).
+    pub fn preset_applied(&mut self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+        const MEMO: usize = 64;
+        let current = self.develop_of(id)?;
+        let mut d = self.preset_composed(id, preset, amount)?;
+        // a preset that names only the balance choice measures the scan again, as `preset.apply` does
+        let names = preset.settings.get("negative").and_then(serde_json::Value::as_object).is_some_and(|n| n.contains_key("measured"));
+        let remeasure = crate::cmd::choice_needs_measuring(&current, &d, names);
+        if !remeasure && (d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d)) {
+            return Some(d);
+        }
+        let profiles = self.media.camera_profiles_stamp();
+        let denoised = self.denoise.generation;
+        if self.auto_wb_memo_at != self.catalog.revision || self.auto_wb_memo_profiles != profiles || self.auto_wb_memo_denoise != denoised {
+            self.auto_wb_memo.clear();
+        }
+        // (a failed one is dropped once it is old enough, to be tried again)
+        self.auto_wb_memo.retain(|(_, _, _, failed, _)| failed.is_none_or(|at| at.elapsed() < AUTO_WB_RETRY));
+        // (keyed by whether the scan is measured again too: a preset that names the current measurement composes to
+        // the same settings as one that doesn't, and only the second one measures)
+        if let Some((_, _, done, _, _)) =
+            self.auto_wb_memo.iter().find(|(photo, asked, _, _, again)| *photo == id && *asked == d && *again == remeasure)
+        {
+            return Some(done.clone());
+        }
+        let asked = d.clone();
+        // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once
+        // for a few seconds, not on every frame the panel draws)
+        let failed = if let Err(e) = crate::cmd::remeasure_for_choice(self, id, &current, &mut d, names, false, "preset.apply") {
+            // nothing to show but the photo's own settings
+            log::warn!("Measuring photo {} for a preview: {e}", id.0);
+            d = (*current).clone();
+            Some(web_time::Instant::now())
+        } else if d.wb.mode == lightcraft_develop::WbMode::Auto
+            && !crate::cmd::converts_alike(&current, &d)
+            && let Err(e) = self.refresh_auto_wb(id, &current, &mut d)
+        {
+            log::warn!("Auto white balance on photo {}: {e}", id.0);
+            Some(web_time::Instant::now())
+        } else {
+            None
+        };
+        if self.auto_wb_memo.len() >= MEMO {
+            self.auto_wb_memo.remove(0);
+        }
+        // (the decode may have recorded an as-shot white, which is a change: the revision is read after it)
+        self.auto_wb_memo_at = self.catalog.revision;
+        self.auto_wb_memo_profiles = profiles;
+        self.auto_wb_memo_denoise = denoised;
+        self.auto_wb_memo.push((id, asked, d.clone(), failed, remeasure));
+        Some(d)
+    }
+
+    /// The settings after applying `preset` to photo `id` at `amount`, an Auto white balance as the photo has it.
+    /// The settings the preset names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
     /// when a default preset recorded one (`import_look`); a photo without one (its settings came
     /// from an XMP sidecar or a catalog import, which record none) composes them on its current
     /// settings instead, since the camera defaults are not its import state. Either way, the
     /// settings the preset does not name keep the photo's values (issue #2159). The `preset.apply`
-    /// command and the UI's hover previews share this, so hovering shows exactly what a click commits.
-    pub fn preset_applied(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+    /// command, the hover previews and the thumbnails share this, white balance preparation
+    /// included ([`apply_preset_to_photo`]).
+    pub fn preset_composed(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
         let current = self.develop_of(id)?;
         let photo = self.catalog.photo(id)?;
         // The original is read only below 100 %: the panel asks for every visible row at 100 % on
         // every frame, and then neither the import state nor a copy of the photo's settings is built.
-        let look;
-        let original: &DevelopSettings = match &photo.import_look {
-            Some(_) if (amount - 1.0).abs() >= 1e-9 => {
-                look = photo.import_defaults();
-                &look
-            }
-            _ => &current,
-        };
-        Some(preset.apply_on(&current, original, amount))
+        let original = photo.import_look.as_ref().filter(|_| (amount - 1.0).abs() >= 1e-9).map(|_| photo.import_defaults());
+        // the photo's source is read only for a preset that needs it (one white balance number):
+        // the panel asks for every visible row on every frame
+        let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };
+        Some(apply_preset_to_photo(preset, &current, original.as_ref(), amount, &info))
     }
 
     /// Add imported presets. Identical presets (same name, group and settings) already present are
@@ -632,6 +698,41 @@ impl Session {
             "groups": groups,
         })
     }
+}
+
+/// Apply `preset` to a photo's settings `current` at `amount` (1.0 = 100 %), composing on
+/// `original` (the photo's import state; `None`: `current` itself, see [`Preset::apply_on`]): the
+/// one path every caller that puts a preset on a photo takes (the `preset.apply` command,
+/// thumbnails and hover previews through [`Session::preset_applied`], importing with a preset,
+/// import defaults), so all of them show and store the same result.
+///
+/// `info` is the photo's source: a hand-written preset may name one white balance number only, and
+/// then it means what a one-field partial means (`prepare_photo_for_wb_partial`, shared with
+/// `develop.merge`, issue #2910): the photo (and its original) are brought onto the preset's scale
+/// with the photo's own as-shot white first, and the result is put back on the scale the photo is
+/// edited on. Without an import state a zero (or negative) `amount` returns `current` exactly as it
+/// was, before any preparation, so a preview at nothing never turns As Shot into Custom; with one,
+/// 0 % is the import state's value for each setting the preset names ([`Preset::apply_on`]). A NaN
+/// `amount` changes nothing.
+pub fn apply_preset_to_photo(
+    preset: &Preset,
+    current: &DevelopSettings,
+    original: Option<&DevelopSettings>,
+    amount: f64,
+    info: &lightcraft_pipeline::SourceInfo,
+) -> DevelopSettings {
+    if amount.is_nan() || (amount <= 0.0 && original.is_none()) {
+        return current.clone();
+    }
+    let prepared = crate::cmd::prepare_photo_for_wb_partial(current, &preset.settings, info);
+    let on_kelvin_scale = prepared.is_some() && info.raw && !info.relative_wb;
+    let base = prepared.as_ref().unwrap_or(current);
+    let prepared_original = original.map(|o| crate::cmd::prepare_photo_for_wb_partial(o, &preset.settings, info).unwrap_or_else(|| o.clone()));
+    let mut next = preset.apply_on(base, prepared_original.as_ref().unwrap_or(base), amount);
+    if on_kelvin_scale {
+        lightcraft_pipeline::local::normalize_wb(&mut next, info);
+    }
+    next
 }
 
 #[cfg(test)]

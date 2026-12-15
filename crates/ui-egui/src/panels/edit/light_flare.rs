@@ -6,7 +6,7 @@
 
 use super::{LightcraftApp, Tokens, control, register, text_button};
 use crate::icons::{Icon, paint};
-use crate::widgets::{announce_disclosure, announce_selected, icon_button, one_line};
+use crate::widgets::{announce_disclosure, icon_button, one_line};
 use egui::{Align2, Rect, Sense, Stroke, pos2, vec2};
 use lightcraft_develop::DevelopSettings;
 use lightcraft_develop::flare::{FlareCategory, LensFlare, MAX_FLARES, PART_KINDS, TextureKind, presets, range};
@@ -261,10 +261,15 @@ fn preset_row(app: &mut LightcraftApp, ui: &mut egui::Ui, i: usize, f: &LensFlar
                 ui.label(egui::RichText::new(crate::i18n::tr("Preset")).font(t.font(13.0)).color(t.text_dim));
                 let max = ui.available_width();
                 let r = crate::widgets::dropdown_within(ui, "lightFlarePreset", &f.preset, t.font(14.0), t.text_label, max);
-                let below = r.rect.bottom();
-                egui::Popup::menu(&r).show(|ui| {
-                    crate::menu_level::level(ui, 1, Some(below), |ui| preset_menu(app, ui, i, &f.preset, below));
-                });
+                // a speculative pass (egui sizing, an SDK measure) shows no menu: its rows would claim the real run's ids
+                if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+                    use craft::ui::contract::overlay::Trigger;
+                    use craft::ui::contract::{Props as _, ShowContainer as _};
+                    craft::ui::menu::Menu::new(crate::i18n::tr("Preset").to_owned())
+                        .id_salt(("light-flare-preset-menu", i))
+                        .opened_by(&r, Trigger::Click)
+                        .show(ui, |ui, _| preset_menu(app, ui, i, &f.preset));
+                }
             });
         });
     });
@@ -308,29 +313,32 @@ fn texture(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, i: u
     control(app, ui, d, &format!("lightFlare.{i}.textureOpacity"), on && tex.kind != TextureKind::None);
 }
 
-fn preset_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, index: usize, current: &str, below: f32) {
+/// The preset library: one submenu per kind of lens, its presets as checkable rows.
+fn preset_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, index: usize, current: &str) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::{Menu, MenuItem};
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let mut pick: Option<&'static str> = None;
     for c in FlareCategory::ALL {
-        let r = crate::widgets::menu_button(ui, crate::i18n::tr(c.label()), |ui| {
-            crate::menu_level::level(ui, 2, Some(below), |ui| {
-                ui.set_min_width(170.0);
+        let row = ui.push_id(("light-flare-preset-group", c.id()), |ui| {
+            Menu::submenu_row(ui, crate::i18n::tr(c.label()).to_owned(), |ui, _| {
                 for p in presets(c) {
-                    let item = ui.selectable_label(p.name == current, p.name);
-                    register(ui, format!("lightFlarePreset:{}", p.name), item.rect);
-                    if item.clicked() {
-                        pick = Some(p.name);
+                    let item = MenuItem::new(p.name.to_owned()).id_salt(("light-flare-preset", p.name)).entry_checked(p.name == current).show(ui);
+                    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+                        crate::widgets::register_response(format!("lightFlarePreset:{}", p.name), item.response.rect, &item.response);
+                        if item.ran {
+                            pick = Some(p.name);
+                        }
                     }
                 }
-            });
+            })
         });
-        register(ui, format!("lightFlarePreset:group:{}", c.id()), r.response.rect);
-        if r.inner.is_some() {
-            crate::menu_level::set_anchor(ui.ctx(), 2, r.response.rect);
+        if real {
+            crate::widgets::register_response(format!("lightFlarePreset:group:{}", c.id()), row.inner.response.rect, &row.inner.response);
         }
     }
     if let Some(name) = pick {
         let _ = app.run("lightFlare.preset", json!({"preset": name, "index": index}));
-        ui.close();
     }
 }
 
@@ -588,4 +596,10 @@ fn part_colour(app: &mut LightcraftApp, ui: &mut egui::Ui, i: usize, k: usize, e
         app.ui.flare_colour_editing = false;
         let _ = app.run("develop.endInteraction", json!({}));
     }
+}
+
+/// Names a row or switch that is on or off (a selected flare or part, a shown one) for screen readers.
+fn announce_selected(resp: &egui::Response, name: impl Into<String>, selected: bool) {
+    let name = name.into();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), selected, name.clone()));
 }
